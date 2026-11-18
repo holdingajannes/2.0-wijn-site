@@ -299,3 +299,4 @@ dialog::backdrop { background: rgba(20, 16, 10, 0.45); }
 .meta-inline { color: var(--muted); }
 .check-row { display: flex; align-items: center; gap: 0.5rem; }
 .check-row input { width: auto; min-height: 0; }
+.badge-b2b { background: #efe3f1; color: #5a3463; }

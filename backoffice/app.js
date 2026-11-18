@@ -308,6 +308,7 @@
         h("td", {}, [
           badge(o.status),
           o.paid_at ? h("span", { class: "badge badge-betaald", text: "Betaald" }) : null,
+          o.is_b2b ? h("span", { class: "badge badge-b2b", text: "B2B" }) : null,
           o.source === "handmatig" ? h("span", { class: "badge badge-manual", text: "Handmatig" }) : null,
           o.edited_at ? h("span", { class: "badge badge-edited", text: "Aangepast" }) : null
         ]),
@@ -508,11 +509,23 @@
     invalid_quantity: "Vul per wijn een heel aantal tussen 0 en 99 in.",
     invalid_price: "Vul een prijs in tussen € 0,00 en € 999,99.",
     no_items: "Een bestelling moet minstens één fles bevatten.",
+    no_b2b_price: "Voor deze wijn is geen B2B-prijs ingesteld.",
     unknown_product: "Deze wijn is niet (meer) beschikbaar.",
     duplicate_product: "Een wijn staat dubbel in de bestelling.",
     not_allowed: "Je hebt geen toegang om bestellingen toe te voegen."
   };
   var NEW_ORDER_STATUSES = ["nieuw", "bevestigd", "geleverd"];
+
+  // B2B-bestellingen rekenen met prijzen exclusief btw; de btw komt er over het totaal bovenop
+  // (dezelfde som als in de database, zodat het bedrag op de factuur klopt tot op de cent).
+  function vatPct() { return state.settings ? Number(state.settings.vat_rate) : 21; }
+  function round2(n) { return Math.round(n * 100) / 100; }
+  function exclUnit(it) { return round2(Number(it.unit_price_incl) / (1 + vatPct() / 100)); }
+  function b2bSplit(excl) {
+    var e = round2(excl);
+    var vat = round2(e * vatPct() / 100);
+    return { excl: e, vat: vat, incl: round2(e + vat) };
+  }
 
   function openNewOrder() {
     openOrderId = null;
@@ -547,36 +560,61 @@
     var paid = h("input", { type: "checkbox", id: "new-paid" });
     var note = h("textarea", { id: "new-note", rows: "2", maxlength: "1000", placeholder: "bijv. telefonisch besteld, betaalt contant bij levering" });
 
+    var b2b = h("input", { type: "checkbox", id: "new-b2b" });
     var rows = state.products.filter(function (p) { return p.active; }).map(function (p) {
       return {
-        slug: p.slug, name: p.name, price: Number(p.price_incl),
+        slug: p.slug, name: p.name, product: p, price: Number(p.price_incl),
         qty: h("input", { type: "number", min: "0", max: "99", step: "1", value: "0", "aria-label": "Aantal " + p.name }),
         priceInput: h("input", { type: "text", inputmode: "decimal", autocomplete: "off", value: Number(p.price_incl).toFixed(2).replace(".", ","), "aria-label": "Prijs per fles " + p.name })
       };
     });
     var totalEl = h("span", { class: "num", text: money(0) });
+    var totalLabel = h("span", { text: "Totaal incl. btw" });
+    var totalNote = h("p", { class: "hint", hidden: true });
+    var priceHead = h("span", { text: "Prijs per fles" });
 
     function parsePrice(r) {
       var v = parseFloat(String(r.priceInput.value).replace(",", "."));
       return v >= 0 && v < 1000 ? Math.round(v * 100) / 100 : NaN;
     }
     function recompute() {
-      var total = rows.reduce(function (t, r) {
+      var sumPrices = rows.reduce(function (t, r) {
         var q = parseInt(r.qty.value, 10), p = parsePrice(r);
         return t + (q > 0 && !isNaN(p) ? q * p : 0);
       }, 0);
-      totalEl.textContent = money(total);
+      if (b2b.checked) {
+        var split = b2bSplit(sumPrices);
+        totalEl.textContent = money(split.incl);
+        totalNote.textContent = money(split.excl) + " excl. btw + " + money(split.vat) + " btw (" + numberFmt.format(vatPct()) + "%)";
+      } else {
+        totalEl.textContent = money(sumPrices);
+      }
     }
+    // Wisselen tussen gewone prijzen (incl. btw) en B2B-prijzen (excl. btw): de prijsvelden worden opnieuw gevuld.
+    function applyMode() {
+      var on = b2b.checked;
+      priceHead.textContent = on ? "Prijs per fles excl. btw" : "Prijs per fles";
+      totalLabel.textContent = "Totaal incl. btw";
+      totalNote.hidden = !on;
+      rows.forEach(function (r) {
+        var base = on ? r.product.b2b_price_excl : r.product.price_incl;
+        r.priceInput.value = base == null ? "" : Number(base).toFixed(2).replace(".", ",");
+        r.priceInput.setAttribute("aria-label", (on ? "Prijs excl. btw per fles " : "Prijs per fles ") + r.name);
+      });
+      recompute();
+    }
+    b2b.addEventListener("change", applyMode);
 
     var itemsBox = h("div", { class: "edit-box" }, [
-      h("div", { class: "edit-row edit-head" }, [h("span", { text: "Wijn" }), h("span", { text: "Prijs per fles" }), h("span", { text: "Aantal" })])
+      h("div", { class: "edit-row edit-head" }, [h("span", { text: "Wijn" }), priceHead, h("span", { text: "Aantal" })])
     ]);
     rows.forEach(function (r) {
       r.qty.addEventListener("input", recompute);
       r.priceInput.addEventListener("input", recompute);
       itemsBox.appendChild(h("div", { class: "edit-row" }, [h("span", { text: "Druif & Draad " + r.name + " (voorraad " + stockOf(r.slug) + ")" }), r.priceInput, r.qty]));
     });
-    itemsBox.appendChild(h("div", { class: "edit-total" }, [h("span", { text: "Totaal incl. btw" }), totalEl]));
+    itemsBox.appendChild(h("div", { class: "edit-total" }, [totalLabel, totalEl]));
+    itemsBox.appendChild(totalNote);
 
     var save = h("button", { type: "submit", class: "btn btn-primary", id: "new-save", text: "Bestelling toevoegen" });
     var form = h("form", { class: "return-form", novalidate: true }, [
@@ -586,6 +624,7 @@
       f.date.label,
       h("label", {}, ["Status", status]),
       h("label", { class: "span-2 check-row" }, [paid, "Al betaald (bijvoorbeeld contant bij een verkoop)"]),
+      h("label", { class: "span-2 check-row" }, [b2b, "B2B-prijzen (zakelijke klant, prijzen exclusief btw)"]),
       h("div", { class: "span-2" }, [h("h3", { text: "Wijnen" }), itemsBox]),
       h("label", { class: "span-2" }, ["Interne notitie (optioneel, de klant ziet dit niet)", note]),
       h("div", { class: "span-2 row" }, [
@@ -616,7 +655,7 @@
       save.disabled = true;
       sb.rpc("create_manual_order", { p_order: {
         name: v(f.name), email: v(f.email), phone: v(f.phone), street: v(f.street), house_number: v(f.number),
-        addition: v(f.addition), postcode: v(f.postcode), city: v(f.city), status: status.value, paid: paid.checked,
+        addition: v(f.addition), postcode: v(f.postcode), city: v(f.city), status: status.value, paid: paid.checked, b2b: b2b.checked,
         order_date: v(f.date), internal_note: note.value.trim(), items: items
       } }).then(function (res) {
         if (res.error || !res.data) {
@@ -655,10 +694,30 @@
     no_change: "Er is niets gewijzigd.",
     no_items: "Een bestelling moet minstens één fles bevatten. Zet de bestelling op Geannuleerd als hij vervalt.",
     invalid_quantity: "Vul per wijn een heel aantal tussen 0 en 99 in.",
+    no_b2b_price: "Voor deze wijn is geen B2B-prijs ingesteld.",
     unknown_product: "Deze wijn is niet (meer) beschikbaar."
   };
 
   function itemsTable(order, items) {
+    if (order.is_b2b) {
+      // B2B: prijzen exclusief btw, daaronder de btw en het totaal.
+      var excl = items.reduce(function (t, it) { return t + it.quantity * exclUnit(it); }, 0);
+      var split = b2bSplit(excl);
+      return h("table", { class: "items" }, [
+        h("tbody", {}, items.map(function (it) {
+          return h("tr", {}, [
+            h("td", { text: it.quantity + " × " + it.product_name }),
+            h("td", { class: "num", text: money(exclUnit(it)) + " excl." }),
+            h("td", { class: "num", text: money(it.quantity * exclUnit(it)) })
+          ]);
+        })),
+        h("tfoot", {}, [
+          h("tr", {}, [h("td", { text: "Totaal excl. btw" }), h("td"), h("td", { class: "num", text: money(split.excl) })]),
+          h("tr", {}, [h("td", { text: "BTW " + numberFmt.format(vatPct()) + "%" }), h("td"), h("td", { class: "num", text: money(Number(order.total_incl) - split.excl) })]),
+          h("tr", {}, [h("td", { text: "Totaal incl. btw" }), h("td"), h("td", { class: "num", text: money(order.total_incl) })])
+        ])
+      ]);
+    }
     return h("table", { class: "items" }, [
       h("tbody", {}, items.map(function (it) {
         return h("tr", {}, [
@@ -701,13 +760,19 @@
     var rows = [];
     state.products.filter(function (p) { return p.active; }).forEach(function (p) {
       var ex = existing[p.slug];
-      rows.push({ slug: p.slug, name: p.name, price: ex ? Number(ex.unit_price_incl) : Number(p.price_incl), qty: ex ? ex.quantity : 0 });
+      var fresh = order.is_b2b ? Number(p.b2b_price_excl || 0) : Number(p.price_incl);
+      rows.push({ slug: p.slug, name: p.name, price: ex ? (order.is_b2b ? exclUnit(ex) : Number(ex.unit_price_incl)) : fresh, qty: ex ? ex.quantity : 0 });
     });
     items.forEach(function (it) {
       if (!rows.some(function (r) { return r.slug === it.product_slug; })) {
-        rows.push({ slug: it.product_slug, name: it.product_name, price: Number(it.unit_price_incl), qty: it.quantity });
+        rows.push({ slug: it.product_slug, name: it.product_name, price: order.is_b2b ? exclUnit(it) : Number(it.unit_price_incl), qty: it.quantity });
       }
     });
+    // Totaal van een lijst { qty, price }: bij B2B zijn de prijzen excl. btw en komt de btw er bovenop.
+    function totalOf(list) {
+      var raw = list.reduce(function (t, c) { return t + Math.max(0, c.qty) * c.row.price; }, 0);
+      return order.is_b2b ? b2bSplit(raw).incl : raw;
+    }
 
     var totalEl = h("span", { class: "num", text: money(order.total_incl) });
     function current() {
@@ -717,8 +782,7 @@
       });
     }
     function recompute() {
-      var total = current().reduce(function (t, c) { return t + Math.max(0, c.qty) * c.row.price; }, 0);
-      totalEl.textContent = money(total);
+      totalEl.textContent = money(totalOf(current()));
     }
 
     var box = h("div", { class: "edit-box" });
@@ -727,7 +791,7 @@
       r.input.addEventListener("input", recompute);
       box.appendChild(h("div", { class: "edit-row" }, [
         h("span", { text: "Druif & Draad " + r.name }),
-        h("span", { class: "num", text: money(r.price) }),
+        h("span", { class: "num", text: money(r.price) + (order.is_b2b ? " excl." : "") }),
         r.input
       ]));
     });
@@ -746,7 +810,7 @@
       if (bottles === 0) { toast(EDIT_ERRORS.no_items, true); return; }
       var changed = counts.some(function (c) { return c.qty !== c.row.qty; });
       if (!changed) { toast(EDIT_ERRORS.no_change, true); return; }
-      var newTotal = counts.reduce(function (t, c) { return t + c.qty * c.row.price; }, 0);
+      var newTotal = totalOf(counts);
       if (!window.confirm("Bestelling #" + order.order_number + " aanpassen?\n\nTotaal van " + money(order.total_incl) + " naar " + money(newTotal) + ".\nDe aanpassing wordt vastgelegd in het logboek.")) return;
 
       var payload = {};
@@ -1228,8 +1292,11 @@
       ],
       seller: seller,
       customer: snap.customer || {},
+      b2b: !!snap.b2b,
       lines: (snap.lines || []).map(function (l) {
-        return { desc: "Druif & Draad " + l.name, qty: l.quantity, unit: l.unit_price_incl, total: l.line_total_incl };
+        return snap.b2b
+          ? { desc: "Druif & Draad " + l.name, qty: l.quantity, unit: l.unit_price_excl, total: l.line_total_excl }
+          : { desc: "Druif & Draad " + l.name, qty: l.quantity, unit: l.unit_price_incl, total: l.line_total_incl };
       }),
       vatRate: inv.vat_rate, excl: inv.total_excl, vat: inv.vat_amount, incl: inv.total_incl,
       payText: "Wij verzoeken u het bedrag van " + money(inv.total_incl) + " vóór " + dateOnly(inv.due_on) +
@@ -1322,8 +1389,8 @@
     doc.setFont("helvetica", "bold"); doc.setFontSize(9); dark();
     text("Omschrijving", L + 2, top + 5.4);
     text("Aantal", 118, top + 5.4, { align: "right" });
-    text("Prijs incl. btw", 152, top + 5.4, { align: "right" });
-    text("Totaal incl. btw", R - 2, top + 5.4, { align: "right" });
+    text(model.b2b ? "Prijs excl. btw" : "Prijs incl. btw", 152, top + 5.4, { align: "right" });
+    text(model.b2b ? "Totaal excl. btw" : "Totaal incl. btw", R - 2, top + 5.4, { align: "right" });
 
     doc.setFont("helvetica", "normal"); doc.setFontSize(10);
     y = top + 14;
@@ -1426,13 +1493,13 @@
     var rows = visibleOrders();
     if (!rows.length) { toast("Er zijn geen bestellingen om te exporteren.", true); return; }
     var products = state.products.slice();
-    var head = ["Bestelnummer", "Datum", "Herkomst", "Status", "Betaald", "Aangepast", "Naam", "E-mail", "Telefoon", "Straat", "Huisnummer", "Toevoeging", "Postcode", "Plaats", "Flessen"]
+    var head = ["Bestelnummer", "Datum", "Herkomst", "B2B", "Status", "Betaald", "Aangepast", "Naam", "E-mail", "Telefoon", "Straat", "Huisnummer", "Toevoeging", "Postcode", "Plaats", "Flessen"]
       .concat(products.map(function (p) { return p.name; }))
       .concat(["Totaal incl. btw", "Factuurnummer", "Retour flessen", "Terugbetaald"]);
     var data = rows.slice().sort(function (a, b) { return a.order_number - b.order_number; }).map(function (o) {
       var inv = invoiceFor(o.id);
       var rets = state.returns.filter(function (r) { return r.order_id === o.id; });
-      return [o.order_number, dateTime(o.created_at), o.source === "handmatig" ? "Handmatig" : "Website", STATUS_LABEL[o.status] || o.status, o.paid_at ? "Ja" : "Nee", o.edited_at ? "Ja" : "Nee",
+      return [o.order_number, dateTime(o.created_at), o.source === "handmatig" ? "Handmatig" : "Website", o.is_b2b ? "Ja" : "Nee", STATUS_LABEL[o.status] || o.status, o.paid_at ? "Ja" : "Nee", o.edited_at ? "Ja" : "Nee",
         o.name, o.email, o.phone, o.street, o.house_number, o.addition, o.postcode, o.city, bottlesOf(o)]
         .concat(products.map(function (p) {
           return (o.order_items || []).filter(function (it) { return it.product_slug === p.slug; }).reduce(function (t, it) { return t + it.quantity; }, 0);
