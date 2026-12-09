@@ -110,7 +110,8 @@
   function signOutHere() { return sb.auth.signOut({ scope: "local" }); }
 
   $("#logout").addEventListener("click", function () {
-    if (window.confirm("Uitloggen op dit toestel?")) signOutHere();
+    if (!window.confirm("Uitloggen op dit toestel? Je krijgt hier dan ook geen meldingen meer.")) return;
+    removeThisDevice().then(signOutHere);
   });
 
   function wait(text, canRetry) {
@@ -148,6 +149,7 @@
       state.userId = session.user.id;
       render();
       load();
+      syncPush();
     }).catch(offline);
   }
 
@@ -156,6 +158,122 @@
     // Niet direct in deze callback nieuwe aanvragen doen (bekend probleem van supabase-js).
     setTimeout(function () { route(session); }, 0);
   });
+
+  /* ---------- Meldingen (pushberichten) ---------- */
+
+  var vapidKey = config.vapidPublicKey || "";
+  var pushSupported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").catch(function () { /* geen meldingen, de app werkt verder */ });
+    navigator.serviceWorker.addEventListener("message", function (e) {
+      var d = e.data || {};
+      if (d.type === "refresh") load();
+      // Tik op een melding terwijl de app al open is: ga naar die bestelling.
+      else if (d.type === "open" && /^\.\/(#order=[0-9a-fA-F-]{36})?$/.test(String(d.url))) {
+        location.hash = String(d.url).slice(2);
+      }
+    });
+  }
+
+  function withTimeout(promise, ms, fallback) {
+    return Promise.race([promise, new Promise(function (resolve) { setTimeout(function () { resolve(fallback); }, ms); })]);
+  }
+  function currentSub() {
+    return withTimeout(navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }), 3000, null);
+  }
+  function keyBytes(b64) {
+    var pad = "====".slice(0, (4 - b64.length % 4) % 4);
+    var raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  function saveSub(sub) {
+    var keys = (sub.toJSON() || {}).keys || {};
+    return sb.rpc("save_push_subscription", { p_endpoint: sub.endpoint, p_p256dh: keys.p256dh, p_auth: keys.auth });
+  }
+  function removeThisDevice() {
+    if (!pushSupported || !vapidKey) return Promise.resolve();
+    return currentSub().then(function (sub) {
+      if (!sub) return null;
+      return sb.rpc("remove_push_subscription", { p_endpoint: sub.endpoint }).then(function () { return sub.unsubscribe(); });
+    }).catch(function () { /* lukt het niet, dan ruimt de server het later zelf op */ });
+  }
+
+  function enablePush(btn) {
+    btn.disabled = true;
+    Notification.requestPermission().then(function (permission) {
+      if (permission !== "granted") { toast("Meldingen zijn niet toegestaan.", true); return; }
+      return navigator.serviceWorker.ready.then(function (reg) {
+        return reg.pushManager.getSubscription().then(function (existing) {
+          return existing || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(vapidKey) });
+        });
+      }).then(function (sub) {
+        return saveSub(sub).then(function (res) {
+          if (res.error) throw res.error;
+          toast("Meldingen staan aan");
+        });
+      });
+    }).catch(function () { toast("Meldingen aanzetten is niet gelukt.", true); }).then(renderPush);
+  }
+
+  function disablePush(btn) {
+    btn.disabled = true;
+    removeThisDevice().then(function () { toast("Meldingen staan uit"); }).then(renderPush);
+  }
+
+  function testPush(btn) {
+    btn.disabled = true;
+    sb.functions.invoke("notify-order", { body: { test: true } }).then(function (res) {
+      if (res.error) toast("Testmelding versturen is niet gelukt.", true);
+      else if (res.data && res.data.sent) toast("Testmelding verstuurd");
+      else toast("Geen toestel gevonden. Zet de meldingen uit en weer aan.", true);
+    }).catch(function () { toast("Testmelding versturen is niet gelukt.", true); }).then(function () { btn.disabled = false; });
+  }
+
+  function renderPush() {
+    var box = $("#push-box");
+    box.textContent = "";
+    if (!vapidKey) { box.hidden = true; return Promise.resolve(); }
+    box.hidden = false;
+    box.appendChild(h("h2", { text: "Meldingen" }));
+    function say(text, buttons) {
+      box.appendChild(h("p", { class: "muted", text: text }));
+      (buttons || []).forEach(function (b) { box.appendChild(b); });
+    }
+    if (!pushSupported) {
+      say(/iPhone|iPad/.test(navigator.userAgent)
+        ? "Meldingen werken pas als de app op je beginscherm staat: tik op de deelknop en kies Zet op beginscherm. Open de app daarna via het icoon."
+        : "Deze browser ondersteunt geen meldingen.");
+      return Promise.resolve();
+    }
+    if (Notification.permission === "denied") {
+      say("Meldingen zijn geblokkeerd voor deze app. Zet ze aan in de instellingen van je telefoon.");
+      return Promise.resolve();
+    }
+    return currentSub().then(function (sub) {
+      if (sub && Notification.permission === "granted") {
+        say("Meldingen staan aan op dit toestel.", [
+          h("button", { type: "button", class: "btn btn-wide", id: "push-test", text: "Stuur een testmelding", onclick: function (e) { testPush(e.currentTarget); } }),
+          h("button", { type: "button", class: "link", id: "push-off", text: "Meldingen uitzetten", onclick: function (e) { disablePush(e.currentTarget); } })
+        ]);
+      } else {
+        say("Krijg een melding zodra er een bestelling via de website binnenkomt.", [
+          h("button", { type: "button", class: "btn btn-primary btn-wide", id: "push-on", text: "Meldingen aanzetten", onclick: function (e) { enablePush(e.currentTarget); } })
+        ]);
+      }
+    }).catch(function () { say("Meldingen zijn nu niet beschikbaar."); });
+  }
+
+  // Na het inloggen: gegevens van dit toestel bijwerken (de sleutel kan veranderd zijn) en het blok tonen.
+  function syncPush() {
+    if (!vapidKey) return;
+    var ready = pushSupported && Notification.permission === "granted"
+      ? currentSub().then(function (sub) { return sub ? saveSub(sub) : null; }).catch(function () {})
+      : Promise.resolve();
+    ready.then(renderPush);
+  }
 
   /* ---------- Gegevens ---------- */
 
