@@ -334,9 +334,11 @@
 
   var dialog = $("#order-dialog");
   var openOrderId = null;
+  var mailChoiceFor = null; // bestelling waarvoor het keuzevak "bevestigen en factuur mailen" openstaat
   var editingOrder = false;
 
   function closeDialog() {
+    mailChoiceFor = null;
     if (dialog.open) dialog.close();
     openOrderId = null;
     editingOrder = false;
@@ -368,6 +370,13 @@
     statusSelect.addEventListener("change", function () {
       var previous = order.status;
       var next = statusSelect.value;
+      // Bevestigen van een bestelling met e-mailadres: eerst vragen of de factuur meteen mee moet.
+      if (next === "bevestigd" && !inv && order.email && settingsComplete()) {
+        statusSelect.value = previous;
+        mailChoiceFor = order.id;
+        renderDialog();
+        return;
+      }
       sb.from("orders").update({ status: next }).eq("id", order.id).select().then(function (res) {
         if (res.error || !res.data || !res.data.length) {
           statusSelect.value = previous;
@@ -391,7 +400,12 @@
     if (inv) {
       invoiceBox = h("div", { class: "invoice-box" }, [
         h("p", {}, [h("strong", { text: "Factuur " + inv.invoice_number }), " — " + dateOnly(inv.issued_on) + ", betalen vóór " + dateOnly(inv.due_on)]),
-        h("button", { type: "button", class: "btn btn-primary btn-small", text: "Download PDF", onclick: function () { downloadInvoice(inv); } })
+        inv.emailed_at ? h("p", { class: "hint", id: "dlg-mailed", text: "Gemaild naar " + inv.emailed_to + " op " + dateTime(inv.emailed_at) }) : null,
+        h("button", { type: "button", class: "btn btn-primary btn-small", text: "Download PDF", onclick: function () { downloadInvoice(inv); } }),
+        order.email ? h("button", {
+          type: "button", class: "btn btn-small", id: "dlg-mail-invoice", text: inv.emailed_at ? "Opnieuw mailen" : "Mail factuur naar klant",
+          onclick: function (e) { mailInvoiceFromDialog(inv, order, e.currentTarget); }
+        }) : h("p", { class: "hint", text: "Bij deze bestelling is geen e-mailadres bekend, dus mailen kan niet." })
       ]);
     } else if (order.status === "geannuleerd") {
       invoiceBox = h("div", { class: "invoice-box" }, [h("p", { text: "Voor een geannuleerde bestelling kan geen factuur worden gemaakt." })]);
@@ -420,6 +434,16 @@
       h("strong", { text: "Status" }), statusSelect,
       order.edited_at ? h("span", { class: "badge badge-edited", text: "Aangepast op " + dateTime(order.edited_at) }) : null
     ]));
+
+    if (mailChoiceFor === order.id) {
+      dialog.appendChild(h("div", { class: "dialog-section invoice-box", id: "dlg-mail-choice" }, [
+        h("p", {}, [h("strong", { text: "Bestelling bevestigen en de factuur mailen?" })]),
+        h("p", { text: "De factuur wordt gemaakt (het factuurnummer ligt dan vast) en direct gemaild naar " + order.email + "." }),
+        h("button", { type: "button", class: "btn btn-primary btn-small", id: "dlg-confirm-mail", text: "Bevestigen en factuur mailen", onclick: function (e) { confirmAndMail(order, e.currentTarget); } }),
+        h("button", { type: "button", class: "btn btn-small", id: "dlg-confirm-only", text: "Alleen bevestigen", onclick: function () { confirmOnly(order); } }),
+        h("button", { type: "button", class: "btn btn-small", id: "dlg-confirm-cancel", text: "Annuleren", onclick: function () { mailChoiceFor = null; renderDialog(); } })
+      ]));
+    }
 
     if (order.status !== "geannuleerd") {
       var paidBtn = h("button", {
@@ -1208,6 +1232,97 @@
       renderDialog();
       toast("Factuur " + inv.invoice_number + " gemaakt");
       downloadInvoice(inv);
+    });
+  }
+
+  /* ============================================================
+     Factuur mailen
+     ============================================================ */
+
+  var MAIL_ERRORS = {
+    geen_email: "Er is geen e-mailadres bekend bij deze bestelling.",
+    niet_ingesteld: "Factuur mailen is nog niet ingesteld.",
+    mail_mislukt: "De mailservice nam het bericht niet aan."
+  };
+
+  // Vraagt de server om de factuur te mailen. Geeft altijd { ok, message } terug.
+  function mailInvoice(inv, resend) {
+    return sb.functions.invoke("send-invoice", { body: { invoice_id: inv.id, resend: !!resend } }).then(function (res) {
+      if (!res.error) {
+        var d = res.data || {};
+        if (d.sent) {
+          inv.emailed_at = new Date().toISOString();
+          inv.emailed_to = d.to;
+          return { ok: true, message: "Factuur " + inv.invoice_number + " gemaild naar " + d.to };
+        }
+        if (d.already) { if (d.to) inv.emailed_to = d.to; return { ok: true, message: "Deze factuur was al gemaild naar " + (d.to || "de klant") }; }
+        return { ok: false, message: "Factuur mailen is niet gelukt." };
+      }
+      var ctx = res.error.context;
+      var body = ctx && typeof ctx.json === "function" ? ctx.json().catch(function () { return {}; }) : Promise.resolve({});
+      return body.then(function (b) { return { ok: false, message: MAIL_ERRORS[b && b.error] || "Factuur mailen is niet gelukt." }; });
+    }).catch(function () { return { ok: false, message: "Factuur mailen is niet gelukt." }; });
+  }
+
+  function refreshAfterInvoice(order) {
+    mailChoiceFor = null;
+    renderOrders();
+    renderInvoices();
+    renderDashboard();
+    renderDialog();
+    if (order) refreshChanges(order);
+  }
+
+  function mailInvoiceFromDialog(inv, order, btn) {
+    var again = !!inv.emailed_at;
+    var question = again
+      ? "Factuur " + inv.invoice_number + " nogmaals mailen naar " + order.email + "?\n\nDe klant krijgt dan een tweede mail."
+      : "Factuur " + inv.invoice_number + " mailen naar " + order.email + "?";
+    if (!window.confirm(question)) return;
+    btn.disabled = true;
+    mailInvoice(inv, again).then(function (r) {
+      toast(r.message, !r.ok);
+      refreshAfterInvoice(null);
+    });
+  }
+
+  // Bestelling op Bevestigd zetten, de factuur maken en meteen mailen.
+  function confirmAndMail(order, btn) {
+    document.querySelectorAll("#dlg-mail-choice button").forEach(function (b) { b.disabled = true; });
+    sb.from("orders").update({ status: "bevestigd" }).eq("id", order.id).select().then(function (res) {
+      if (res.error || !res.data || !res.data.length) {
+        toast("Status wijzigen is niet gelukt.", true);
+        refreshAfterInvoice(null);
+        return;
+      }
+      order.status = "bevestigd";
+      return sb.rpc("create_invoice", { p_order_id: order.id }).then(function (r) {
+        if (r.error || !r.data) {
+          toast("Bevestigd, maar de factuur kon niet worden gemaakt. Probeer het onder Factuur.", true);
+          refreshAfterInvoice(order);
+          return;
+        }
+        var inv = Array.isArray(r.data) ? r.data[0] : r.data;
+        state.invoices = state.invoices.filter(function (i) { return i.id !== inv.id; });
+        state.invoices.unshift(inv);
+        return mailInvoice(inv, false).then(function (m) {
+          toast(m.ok ? "Bevestigd. " + m.message : "Bevestigd en factuur " + inv.invoice_number + " gemaakt, maar niet gemaild: " + m.message, !m.ok);
+          refreshAfterInvoice(order);
+        });
+      });
+    });
+  }
+
+  function confirmOnly(order) {
+    sb.from("orders").update({ status: "bevestigd" }).eq("id", order.id).select().then(function (res) {
+      if (res.error || !res.data || !res.data.length) {
+        toast("Status wijzigen is niet gelukt.", true);
+        refreshAfterInvoice(null);
+        return;
+      }
+      order.status = "bevestigd";
+      toast("Status opgeslagen");
+      refreshAfterInvoice(order);
     });
   }
 
